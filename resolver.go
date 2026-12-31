@@ -2,7 +2,7 @@
 package fastmsgpack
 
 import (
-	"errors"
+	"strconv"
 	"strings"
 
 	"github.com/Jille/genericz/slicez"
@@ -22,7 +22,7 @@ func Decode(data []byte, opts ...DecodeOption) (any, error) {
 }
 
 // NewResolver prepares a new resolver. It can be reused for multiple Resolve calls.
-// You can't query the same field twice. You can't even query a child of something else you request (e.g. both "person.properties" and "person.properties.age"). This is the only reason NewResolver might return an error.
+// You can't query the same field twice. You can't even query a child of something else you request (e.g. both "person.properties" and "person.properties.age"). This is the only reason NewResolver might return an error, which will be a ConflictingFieldsError.
 // The dictionary is optional and can be nil.
 func NewResolver(fields []string, opts ...DecodeOption) (*Resolver, error) {
 	interests := map[string]any{}
@@ -67,27 +67,62 @@ func (r *Resolver) AddArrayResolver(field string, sub *Resolver) (int, error) {
 	return dst, nil
 }
 
+// ConflictingFieldsError is returned by NewResolver and AddArrayResolver if a field can't be added because it overlaps with a field
+// that was added before, like "a" and "a.b", or the same field twice.
+type ConflictingFieldsError struct {
+	// Field is the field that was being added.
+	Field string
+	// ConflictsWith is a field that was added before. If multiple earlier fields conflict, this is the alphabetically first one.
+	ConflictsWith string
+}
+
+func (e ConflictingFieldsError) Error() string {
+	if e.Field == e.ConflictsWith {
+		return "fastmsgpack: conflicting fields requested: " + strconv.Quote(e.Field) + " is requested twice"
+	}
+	return "fastmsgpack: conflicting fields requested: " + strconv.Quote(e.Field) + " conflicts with " + strconv.Quote(e.ConflictsWith)
+}
+
 func (r *Resolver) addField(field string, what any) error {
 	sp := strings.Split(field, ".")
 	dst := r.interests
-	for len(sp) > 1 {
-		v := dst[sp[0]]
+	for i := 0; i < len(sp)-1; i++ {
+		v := dst[sp[i]]
 		m, ok := v.(map[string]any)
 		if !ok {
 			if v != nil {
-				return errors.New("NewResolver: conflicting fields requested")
+				// Something else is requested at this path, so we can't go deeper.
+				return ConflictingFieldsError{field, strings.Join(sp[:i+1], ".")}
 			}
 			m = map[string]any{}
-			dst[sp[0]] = m
+			dst[sp[i]] = m
 		}
 		dst = m
-		sp = sp[1:]
 	}
-	if dst[sp[0]] != nil {
-		return errors.New("NewResolver: conflicting fields requested: " + field)
+	last := sp[len(sp)-1]
+	if v := dst[last]; v != nil {
+		return ConflictingFieldsError{field, firstFieldIn(field, v)}
 	}
-	dst[sp[0]] = what
+	dst[last] = what
 	return nil
+}
+
+// firstFieldIn returns the alphabetically first field that was requested at or below prefix.
+func firstFieldIn(prefix string, v any) string {
+	for {
+		m, ok := v.(map[string]any)
+		if !ok || len(m) == 0 {
+			return prefix
+		}
+		first := ""
+		for k := range m {
+			if first == "" || k < first {
+				first = k
+			}
+		}
+		prefix += "." + first
+		v = m[first]
+	}
 }
 
 type SubresolverDescription struct {
